@@ -34,8 +34,18 @@ import { renderEquipment, openEquipmentEditor } from './equipment.js';
 import { openSharePreview } from './share.js';
 import { blankSet, resolveLogView, migrateLegacyLogs } from './equipment-link.js';
 import { openLogEditor } from './log-editor.js';
+import {
+  APP_VERSION,
+  APP_VERSION_LABEL,
+  UPDATE_CHECK_INTERVAL_MS,
+  shouldShowUpdateBanner,
+  latestVersionMessage,
+  hasUnsavedEditors,
+  confirmApplyUpdate,
+  shouldReloadOnControllerChange,
+  forceReloadConfirmMessage,
+} from './pwa-update.js';
 
-const APP_VERSION_LABEL = 'v0.4.3（快取 fitness-v7）';
 const VALID_TABS = new Set(['calendar', 'history', 'record', 'equipment', 'settings']);
 const VALID_HISTORY_VIEWS = new Set(['date', 'equipment', 'part']);
 
@@ -1304,10 +1314,17 @@ export function renderSettings(container = document.getElementById('tab-settings
 
     <div class="card stack">
       <h2 class="card-title">關於本應用</h2>
-      <div class="row-between">
-        <span class="muted">App 版本</span>
-        <strong>${esc(APP_VERSION_LABEL)}</strong>
+      <div class="version-row">
+        <div class="version-info">
+          <span class="muted">App 版本</span>
+          <strong>${esc(APP_VERSION_LABEL)}</strong>
+        </div>
+        <button type="button" class="btn btn-primary" data-action="check-update">檢查更新</button>
       </div>
+      <p class="muted">
+        開啟 App、回到前景時會自動檢查；若有新版會在上方出現『有新版，點此更新』。強制重新載入只清除離線快取，不會刪除示範資料、設定或 Firebase 登入。
+      </p>
+      <button type="button" class="btn btn-ghost btn-block" data-action="force-reload">強制重新載入</button>
     </div>
   `;
 
@@ -1564,6 +1581,19 @@ function bindSettingsEvents(container) {
       importInput.value = '';
     }
   });
+
+  // 手動檢查新版更新
+  const checkUpdateBtn = container.querySelector('[data-action="check-update"]');
+  if (checkUpdateBtn) {
+    checkUpdateBtn.addEventListener('click', () => {
+      checkForUpdateManually(checkUpdateBtn);
+    });
+  }
+
+  // 強制重新載入（清除離線快取，不刪除使用者資料與登入狀態）
+  container.querySelector('[data-action="force-reload"]')?.addEventListener('click', () => {
+    forceReloadApp();
+  });
 }
 
 /* ==========================================================================
@@ -1665,15 +1695,313 @@ export async function initApp() {
   window.addEventListener('hashchange', applyHash);
 }
 
-// 瀏覽器環境自動啟動與註冊 Service Worker
-if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  initApp();
+/* ==========================================================================
+   Service Worker 一鍵更新與快取重載機制（v1.0.0）
+   ========================================================================== */
 
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch((err) => {
-        console.warn('Service Worker 註冊失敗：', err);
-      });
+/** Service Worker 註冊物件與更新狀態 */
+let swRegistration = null;
+let swWaitingWorker = null;
+let swHadController = false;
+let swReloading = false;
+let swUpdateTimer = null;
+let swUpdateInitialized = false;
+const watchedRegistrations = new WeakSet();
+
+/**
+ * 檢查指定覆蓋層元素（#modal 或 #sheet）目前是否開啟顯示中
+ * @param {string} id
+ * @returns {boolean}
+ */
+function isOverlayVisible(id) {
+  const el = document.getElementById(id);
+  return Boolean(el && !el.hidden && !el.classList.contains('hidden'));
+}
+
+/**
+ * 顯示畫面上方的新版更新提示橫幅
+ * @param {ServiceWorker | null} [worker]
+ */
+function showUpdateBanner(worker = null) {
+  if (worker) {
+    swWaitingWorker = worker;
+  }
+  const banner = document.getElementById('update-banner');
+  if (banner) {
+    banner.hidden = false;
+    banner.disabled = false;
+    banner.textContent = '有新版，點此更新';
+  }
+}
+
+/**
+ * 處理處於 waiting 狀態的 Service Worker
+ * @param {ServiceWorker | null} worker
+ */
+function handleWaitingWorker(worker) {
+  if (!worker) return;
+  const hasController = Boolean(navigator.serviceWorker?.controller);
+  if (shouldShowUpdateBanner({ waiting: Boolean(worker), hasController })) {
+    showUpdateBanner(worker);
+  } else if (!hasController) {
+    // 首次安裝且尚無控制中 Service Worker 時直接啟用，不顯示橫幅
+    worker.postMessage('SKIP_WAITING');
+  }
+}
+
+/**
+ * 監聽安裝中的 Service Worker 狀態變化，安裝完成即交由 waiting 處理
+ * @param {ServiceWorker | null} worker
+ */
+function watchInstallingWorker(worker) {
+  if (!worker) return;
+  worker.addEventListener('statechange', () => {
+    if (worker.state === 'installed') {
+      handleWaitingWorker(worker);
+    }
+  });
+}
+
+/**
+ * 監看 Service Worker 註冊物件是否有等待啟用的新版
+ * @param {ServiceWorkerRegistration | null} reg
+ */
+function watchForWaitingWorker(reg) {
+  if (!reg) return;
+  if (reg.waiting) {
+    handleWaitingWorker(reg.waiting);
+  }
+  if (reg.installing) {
+    watchInstallingWorker(reg.installing);
+  }
+  if (!watchedRegistrations.has(reg)) {
+    watchedRegistrations.add(reg);
+    reg.addEventListener('updatefound', () => {
+      watchInstallingWorker(reg.installing);
     });
   }
+}
+
+/**
+ * 等待安裝中的 Service Worker 結束 installing 階段
+ * @param {ServiceWorker | null} worker
+ * @param {number} [timeoutMs=15000]
+ * @returns {Promise<void>}
+ */
+function waitForInstallingWorker(worker, timeoutMs = 15000) {
+  if (!worker || worker.state !== 'installing') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      worker.removeEventListener('statechange', onStateChange);
+      resolve();
+    };
+    const onStateChange = () => {
+      if (worker.state !== 'installing') {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    worker.addEventListener('statechange', onStateChange);
+  });
+}
+
+/**
+ * 點擊更新橫幅：確認未存檔編輯狀態後通知新版 Service Worker 立即接管
+ */
+function applyPendingUpdate() {
+  const unsaved = hasUnsavedEditors({
+    modalOpen: isOverlayVisible('modal'),
+    sheetOpen: isOverlayVisible('sheet'),
+  });
+  if (!confirmApplyUpdate(unsaved, (msg) => ctx.confirm(msg))) {
+    return;
+  }
+
+  const banner = document.getElementById('update-banner');
+  if (banner) {
+    banner.disabled = true;
+    banner.textContent = '更新中…';
+  }
+
+  const targetWaiting = swRegistration?.waiting || swWaitingWorker;
+  if (targetWaiting && targetWaiting.state !== 'redundant') {
+    targetWaiting.postMessage('SKIP_WAITING');
+  } else {
+    location.reload();
+  }
+}
+
+/**
+ * 手動檢查更新：呼叫 reg.update() 並等待安裝完成，依結果顯示橫幅或最新版提示
+ * @param {HTMLButtonElement | null} [triggerBtn=null]
+ */
+async function checkForUpdateManually(triggerBtn = null) {
+  if (!('serviceWorker' in navigator)) {
+    toast('目前瀏覽器不支援離線更新功能', true);
+    return;
+  }
+
+  const originalText = triggerBtn?.textContent || '檢查更新';
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = '檢查中…';
+  }
+
+  try {
+    let reg =
+      swRegistration ||
+      (await navigator.serviceWorker.getRegistration('./')) ||
+      (await navigator.serviceWorker.getRegistration());
+
+    if (!reg) {
+      reg = await navigator.serviceWorker.register('./sw.js', {
+        updateViaCache: 'none',
+      });
+    }
+    if (!reg || typeof reg.update !== 'function') {
+      toast(latestVersionMessage(APP_VERSION));
+      return;
+    }
+    swRegistration = reg;
+    watchForWaitingWorker(reg);
+
+    await reg.update();
+
+    if (reg.installing) {
+      await waitForInstallingWorker(reg.installing);
+    }
+
+    const waiting = reg.waiting;
+    const hasController = Boolean(navigator.serviceWorker.controller);
+
+    if (shouldShowUpdateBanner({ waiting: Boolean(waiting), hasController })) {
+      showUpdateBanner(waiting);
+    } else {
+      if (waiting && !hasController) {
+        waiting.postMessage('SKIP_WAITING');
+      }
+      toast(latestVersionMessage(APP_VERSION));
+    }
+  } catch (err) {
+    toast('檢查更新失敗：' + (err?.message || '請確認網路連線後再試'), true);
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = originalText;
+    }
+  }
+}
+
+/**
+ * 強制重新載入：確認後解除所有 Service Worker 並清空 Cache Storage，再重新載入頁面
+ * 注意：只清 Service Worker 與 Cache Storage；不清除 localStorage、sessionStorage、IndexedDB（Firebase 登入存在 IndexedDB，必須保留），也不登出 Firebase
+ */
+async function forceReloadApp() {
+  if (!ctx.confirm(forceReloadConfirmMessage())) {
+    return;
+  }
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((reg) => reg.unregister().catch(() => false)));
+    }
+    if ('caches' in window && typeof caches.keys === 'function') {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key).catch(() => false)));
+    }
+  } catch (err) {
+    console.warn('清除快取或解除 Service Worker 失敗：', err);
+  }
+
+  location.reload();
+}
+
+/**
+ * 初始化 Service Worker 註冊、前景／定時檢查更新與橫幅套用流程
+ */
+export function initServiceWorkerUpdates() {
+  if (swUpdateInitialized) return;
+  swUpdateInitialized = true;
+
+  // 綁定頂部更新橫幅點擊事件
+  const banner = document.getElementById('update-banner');
+  if (banner) {
+    banner.addEventListener('click', () => {
+      applyPendingUpdate();
+    });
+  }
+
+  if (!('serviceWorker' in navigator)) return;
+
+  swHadController = Boolean(navigator.serviceWorker.controller);
+
+  // 新版接管頁面後依條件重新載入（首次註冊與重複事件不觸發重載）
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (
+      shouldReloadOnControllerChange({
+        hadController: swHadController,
+        alreadyReloading: swReloading,
+      })
+    ) {
+      swReloading = true;
+      location.reload();
+      return;
+    }
+    if (navigator.serviceWorker.controller) {
+      swHadController = true;
+    }
+  });
+
+  const triggerUpdateCheck = () => {
+    if (swRegistration) {
+      swRegistration.update().catch(() => {});
+    }
+  };
+
+  const registerSw = async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('./sw.js', {
+        updateViaCache: 'none',
+      });
+      swRegistration = reg;
+      watchForWaitingWorker(reg);
+
+      // 開啟時立即檢查一次更新
+      reg.update().catch(() => {});
+
+      // 回到前景時檢查更新
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          triggerUpdateCheck();
+        }
+      });
+
+      // 每 5 分鐘定期檢查更新
+      if (swUpdateTimer) {
+        clearInterval(swUpdateTimer);
+      }
+      swUpdateTimer = setInterval(triggerUpdateCheck, UPDATE_CHECK_INTERVAL_MS);
+    } catch (err) {
+      console.warn('Service Worker 註冊失敗：', err);
+    }
+  };
+
+  if (document.readyState === 'complete') {
+    registerSw();
+  } else {
+    window.addEventListener('load', registerSw, { once: true });
+  }
+}
+
+// 瀏覽器環境自動啟動與初始化 Service Worker 更新機制
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  initApp();
+  initServiceWorkerUpdates();
 }

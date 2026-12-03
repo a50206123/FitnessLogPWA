@@ -1,5 +1,5 @@
 // 每次修改前端檔案都要把版本號加一
-const CACHE = 'fitness-v7';
+const CACHE = 'fitness-v8';
 
 // 需要預先快取的應用程式外殼（App Shell）資源
 const APP_SHELL = [
@@ -7,6 +7,7 @@ const APP_SHELL = [
   './index.html',
   './styles.css',
   './app.js',
+  './pwa-update.js',
   './calendar.js',
   './history.js',
   './equipment.js',
@@ -54,7 +55,32 @@ self.addEventListener('message', (event) => {
   }
 });
 
-// 攔截請求：同源與 Firebase CDN 使用快取策略，其餘（如 googleapis/firestore）不攔截
+/**
+ * 導覽請求與首頁（index.html）改走 network-first，讓一鍵更新能立刻拿到新版 HTML
+ * @param {Request} request
+ * @param {URL} url
+ * @returns {boolean}
+ */
+function isNetworkFirst(request, url) {
+  if (request.mode === 'navigate') return true;
+  const name = url.pathname.split('/').pop();
+  return name === '' || name === 'index.html';
+}
+
+/**
+ * 將成功的網路回應寫入快取（失敗時忽略）
+ * @param {Cache} cache
+ * @param {Request} request
+ * @param {Response} response
+ */
+function putCache(cache, request, response) {
+  if (response && (response.ok || response.type === 'opaque')) {
+    cache.put(request, response.clone());
+  }
+}
+
+// 攔截請求：同源導覽用 network-first；其他同源 GET 用 cache-first 並背景更新；
+// Firebase CDN 用 stale-while-revalidate；其餘（googleapis／firestore）不攔截
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -72,36 +98,36 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 同源 GET（cache-first 並背景更新）與 gstatic firebasejs（stale-while-revalidate）
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
-      const cached = await cache.match(request);
-
       const networkPromise = fetch(request)
         .then((response) => {
-          if (response && (response.ok || response.type === 'opaque')) {
-            cache.put(request, response.clone());
-          }
+          putCache(cache, request, response);
           return response;
         })
         .catch(() => null);
 
+      // 導覽與 index.html：先網路，失敗才用快取
+      if (isSameOrigin && isNetworkFirst(request, url)) {
+        const networkResponse = await networkPromise;
+        if (networkResponse) return networkResponse;
+        return (
+          (await cache.match(request)) ||
+          (await cache.match('./index.html')) ||
+          (await cache.match('./')) ||
+          Response.error()
+        );
+      }
+
+      // 其他同源 GET 與 Firebase CDN：cache-first，並在背景更新快取
+      const cached = await cache.match(request);
       if (cached) {
         event.waitUntil(networkPromise);
         return cached;
       }
 
       const networkResponse = await networkPromise;
-      if (networkResponse) {
-        return networkResponse;
-      }
-
-      // 離線導覽時回退至首頁快取
-      if (isSameOrigin && request.mode === 'navigate') {
-        return (await cache.match('./index.html')) || (await cache.match('./'));
-      }
-
-      return Response.error();
+      return networkResponse || Response.error();
     })
   );
 });

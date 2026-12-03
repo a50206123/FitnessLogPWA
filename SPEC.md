@@ -239,3 +239,34 @@ export const SHARE_METRICS = Object.freeze({
   - 有衝突 → ctx.openModal「確認受影響的紀錄」：說明變更摘要（名稱 A→B、欄位改名、單位 kg→lb、刪除欄位…），逐項列出「日期 · 第 N 筆 · 欄位（舊單位→新單位）· 原值：第1組 40、第2組 45」，每項一個 `<select>`：保留／對應到「欄位名（單位）」…／刪除；上方「全部保留」「全部刪除」快速鍵；footer「確認並更新」「返回修改」。確認 → applyEquipmentChange(…, resolutions) → saveEquipment ＋ 逐筆 saveLog → 關 modal 與 sheet → toast「已更新器材，連動 N 筆紀錄」。
   - 無衝突 → 直接 applyEquipmentChange（處理改名等連動）並寫回。新器材照舊。
 - sw.js：CACHE 'fitness-v7'，APP_SHELL 加 './equipment-link.js'、'./log-editor.js'。設定頁版本 'v0.4.3（快取 fitness-v7）'。
+
+## v1.0.0（快取 fitness-v8）：不用重開 App 就能更新
+做法對齊工作排程／WorkTik 的一鍵更新。版號一律 **v1.0.0**（設定頁、「已是最新版」文字、README、commit），快取名 **fitness-v8**。
+
+### web/pwa-update.js（純函式＋可注入的瀏覽器操作，tests/pwa-update.test.js）
+匯出常數：
+- `APP_VERSION = 'v1.0.0'`
+- `APP_CACHE = 'fitness-v8'`
+- `APP_VERSION_LABEL = 'v1.0.0（快取 fitness-v8）'`
+- `UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000`
+
+匯出純函式（不碰 DOM，方便測試）：
+- `shouldShowUpdateBanner({ waiting, hasController })`：兩者皆真才顯示橫幅。
+- `latestVersionMessage(version = APP_VERSION)` → `'已是最新版 v1.0.0'`（version 已含 v 前綴就不要再加）。
+- `hasUnsavedEditors({ modalOpen, sheetOpen })`：任一為真即視為有未存檔編輯。
+- `confirmApplyUpdate(hasUnsaved, confirmFn)`：無未存檔直接 true；有未存檔則呼叫 confirmFn('目前有尚未存檔的編輯視窗，更新後未儲存的內容會消失。確定要更新嗎？') 並回傳其結果。
+- `shouldReloadOnControllerChange({ hadController, alreadyReloading })`：第一次取得 controller（hadController=false，例如剛註冊）不 reload；alreadyReloading 為真也不 reload；其餘（已有舊 controller、尚未 reload）回 true。
+- `forceReloadConfirmMessage()` → `'將清除離線快取並重新載入以取得最新版。示範資料、設定與 Firebase 登入都不會刪除。確定嗎？'`
+
+### 畫面與流程（對齊 WorkTik）
+- index.html 在 body 開頭或 topbar 旁加 `<button type="button" id="update-banner" class="update-banner" hidden>有新版，點此更新</button>`。
+- styles.css：`.update-banner` 固定在畫面上方（position:fixed；top: calc(8px + env(safe-area-inset-top))；置中；主色圓角膠囊、白字、陰影、z-index 高於 topbar 但低於 modal；最小點擊高度 44px；[hidden] 隱藏）。設定頁版號列 `.version-row` 讓「檢查更新」與版號同一行，按鈕至少 48px 高。
+- sw.js：CACHE 改 `'fitness-v8'`，APP_SHELL 加 `'./pwa-update.js'`。**install 不要自動 skipWaiting**（維持現況：只在 message 收到 SKIP_WAITING 才 skipWaiting）。 activate 時刪除舊快取並 clients.claim()。導覽請求與首頁（index.html）改 **network-first**（離線才回退快取）；其他同源檔案仍 cache-first 並背景更新。
+- app.js：
+  1. 從 `./pwa-update.js` 匯入常數與函式；`APP_VERSION_LABEL` 改用匯入值（刪掉舊的本地常數）。
+  2. `initServiceWorkerUpdates()`（取代原本只 register 的那段）：`register('./sw.js', { updateViaCache: 'none' })`；`watchForWaitingWorker`（waiting + 已有 controller → 顯示橫幅）；若 waiting 且尚無 controller（首次安裝）直接 postMessage('SKIP_WAITING')；開啟時與 `visibilitychange`（visible 時）以及每 5 分鐘呼叫 `reg.update()`。
+  3. `controllerchange`：用 shouldReloadOnControllerChange 決定是否 reload，用旗標防止重複 reload。
+  4. 點橫幅：若 hasUnsavedEditors（檢查 `#modal` 未 hidden 或 `#sheet` 未 hidden）先 confirm；確認後對 waiting worker postMessage('SKIP_WAITING')；若沒有 waiting 則 location.reload()。
+  5. 設定頁「關於本應用」：版號旁放「檢查更新」按鈕（`data-action="check-update"`）；下方說明「開啟 App、回到前景時會自動檢查；若有新版會在上方出現『有新版，點此更新』。強制重新載入只清除離線快取，不會刪除示範資料、設定或 Firebase 登入。」再放「強制重新載入」按鈕（`data-action="force-reload"`）。
+  6. 手動「檢查更新」：`reg.update()` 後等待 installing 結束；有 waiting 且已有 controller → 顯示橫幅；否則 toast `已是最新版 v1.0.0`。不支援 SW 或檢查失敗時用 toast 說明。
+  7. 「強制重新載入」：confirm 後 unregister 所有 SW、清空 caches.keys()（只清 Cache Storage），然後 reload。**不要**清 localStorage、sessionStorage 或 IndexedDB（Firebase 登入存在 IndexedDB，必須保留），也不要登出 Firebase。
